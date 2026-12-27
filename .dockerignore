@@ -1,0 +1,13 @@
+data
+var
+__pycache__
+*.pyc
+*.pyo
+.git
+.gitignore
+screenshots
+docs
+deploy.sh
+docker-compose.yml
+README.md
+.DS_Store

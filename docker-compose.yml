@@ -1,0 +1,21 @@
+services:
+  homeproxy-switch:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: homeproxy-switch:latest
+    container_name: homeproxy-switch
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    pid: host
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      HP_HTTP_PORT: ${HP_HTTP_PORT:-8666}
+      HP_HOST_APP_PATH: ${APP_DIR:-/opt/homeproxy-switch}
+    volumes:
+      - /:/host
+      - ${APP_DIR:-/opt/homeproxy-switch}:/app
+    labels:
+      hp.probe.port: "${HP_HTTP_PORT:-8666}"
+      hp.probe.title: "打开 HomeProxy Switch 面板"

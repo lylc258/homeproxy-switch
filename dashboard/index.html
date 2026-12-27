@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f7fc">
+  <title>HomeProxy 智能节点面板</title>
+  <link rel="stylesheet" href="/vendor/element-plus/index.css">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/theme.css">
+</head>
+<body>
+<div id="app" v-cloak>
+  <div class="bg-decor"><span class="orb orb-a"></span><span class="orb orb-b"></span><span class="orb orb-c"></span></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 22V10h5.2c3.1 0 5.1 1.8 5.1 4.6 0 2.9-2 4.7-5.2 4.7H9.8V22H6Zm3.8-6.1h1.3c1.2 0 1.9-.5 1.9-1.4s-.7-1.4-1.9-1.4H9.8v2.8ZM18.2 22V10h5.3c2.4 0 4 .9 4.8 2.8.5-1.9 2.1-2.8 4.2-2.8v3.3c-2.2 0-3.5 1.1-3.5 3.3V22h-3.6v-4.9h-3.6V22h-3.6Zm3.6-7.6h1.6c1.2 0 1.9-.4 1.9-1.3s-.7-1.3-1.9-1.3h-1.6v2.6Z" fill="currentColor"/></svg>
+      </div>
+      <div class="brand-text">
+        <h1>HomeProxy 智能节点</h1>
+        <p>自动探测 · 质量评分 · 智能优选</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <el-tag :type="hpRunning ? 'success' : 'danger'" effect="light" round class="hp-status-tag">
+        <span class="status-dot" :class="{ on: hpRunning }"></span>{{ hpRunning ? 'HomeProxy 运行中' : 'HomeProxy 未运行' }}
+      </el-tag>
+      <span class="clock">{{ clock }}</span>
+      <label class="switch-wrap" title="根据综合评分自动切换到最优节点">
+        <span>自动优选</span>
+        <el-switch v-model="autoSelect" :loading="savingAuto" @change="onAutoToggle"></el-switch>
+      </label>
+      <label class="switch-wrap" title="默认隐藏 WAN/IP/网关/内网地址，打开后显示">
+        <span>显示公网IP</span>
+        <el-switch v-model="showPublicIp" @change="onPublicIpToggle"></el-switch>
+      </label>
+      <el-button @click="openSettings">设置</el-button>
+    </div>
+  </header>
+
+  <main class="page" v-if="overview">
+    <nav class="page-menu" aria-label="HomeProxy 面板菜单">
+      <button type="button" :class="['menu-item', { active: activeTab === 'overview' }]" @click="setTab('overview')">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z" fill="currentColor"/></svg>
+        <span>概览</span>
+      </button>
+      <button type="button" :class="['menu-item', { active: activeTab === 'nodes' }]" @click="setTab('nodes')">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 7l8 4 8-4-8-4Zm-8 8 8 4 8-4M4 15l8 4 8-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>节点</span>
+        <span class="menu-badge" v-if="overview">{{ overview.summary.total }}</span>
+      </button>
+      <button type="button" :class="['menu-item', { active: activeTab === 'logs' }]" @click="setTab('logs')">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5V4Zm3 4h8M8 12h8M8 16h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>日志</span>
+      </button>
+    </nav>
+    <div class="tab-panel" v-show="activeTab === 'overview'">
+      <section class="grid overview-top-grid">
+        <div class="card current-card">
+        <template v-if="current">
+        <div class="current-top">
+        <div class="current-id">
+        <div class="flag-badge">{{ (current.region && current.region.flag) || '🌐' }}</div>
+        <div class="current-name">
+        <div class="eyebrow">当前代理节点</div>
+        <h2>{{ current.label || '未选择节点' }}</h2>
+        <div class="current-tags">
+        <span class="tag" v-if="current.type">{{ current.type.toUpperCase() }}</span>
+        <span class="tag" v-if="current.region && current.region.name">{{ current.region.name }}</span>
+        <span class="tag tag-purple" v-if="current.manual">手动选择</span>
+        <span class="prov-tag" v-if="current.provisional">带宽未测 · 评分估算</span>
+        <span class="tag" v-if="!current.type && !current.manual">未探测</span>
+        </div>
+        </div>
+        </div>
+        <el-tooltip content="综合评分：延迟 40% · 抖动 20% · 下载带宽 20% · 握手延迟 20%，可用率低于 80% 平滑衰减" placement="left">
+        <div :class="['score-ring', 'ring-' + gradeClass(current.score)]">
+        <svg viewBox="0 0 96 96">
+        <circle class="ring-bg" cx="48" cy="48" r="40"></circle>
+        <circle class="ring-fg" cx="48" cy="48" r="40" :stroke-dasharray="ringDash + ' 251.3'"></circle>
+        </svg>
+        <div class="ring-text">
+        <div>
+        <div class="ring-score">{{ current.score == null ? '—' : current.score }}</div>
+        <div class="ring-label">{{ current.score == null ? '未评分' : gradeLabel(current.score) }}</div>
+        </div>
+        </div>
+        </div>
+        </el-tooltip>
+        </div>
+        <div class="current-metrics">
+        <div class="metric-box">
+        <div class="k">延迟</div>
+        <div class="v">{{ current.latency != null ? fmtNum(current.latency, 1) : '—' }}<small>ms</small></div>
+        <div class="s">{{ current.checks ? '基于 ' + current.checks + ' 次采样' : '尚无采样' }}</div>
+        </div>
+        <div class="metric-box">
+        <div class="k">抖动</div>
+        <div class="v">{{ current.jitter != null ? fmtNum(current.jitter, 1) : '—' }}<small>ms</small></div>
+        <div class="s">相邻延迟变化</div>
+        </div>
+        <div class="metric-box">
+        <div class="k">可用率</div>
+        <div class="v">{{ current.availability != null ? fmtNum(current.availability, 1) : '—' }}<small>%</small></div>
+        <div class="s">{{ current.failed ? '失败 ' + current.failed + ' 次' : '窗口内无失败' }}</div>
+        </div>
+        <div class="metric-box">
+        <div class="k">下载带宽</div>
+        <div class="v" :class="{ 'bw-fail': bwInfo(current).failed }" :style="{ fontSize: bwInfo(current).failed ? '14px' : '16px' }">{{ bwInfo(current).main }}</div>
+        <div class="s">{{ bwInfo(current).sub }}</div>
+        </div>
+        </div>
+        <div class="current-foot">
+        <span>已保持 <strong>{{ current.since ? fmtRelative(current.since) : '—' }}</strong>（{{ current.since ? fmtDateTime(current.since) : '—' }}）· 状态 <span :class="['state-badge', stateInfo(current.state).cls]">{{ stateInfo(current.state).label }}</span></span>
+        <span>{{ current.reason ? '切换原因：' + current.reason : '' }}</span>
+        </div>
+        <div class="alt-row" v-if="alternatives.length">
+          <div class="alt-title">候选节点 <span class="muted" style="font-weight:500">· 评分前 2</span></div>
+          <div class="alt-list">
+            <div class="alt-item" v-for="n in alternatives.slice(0, 2)" :key="n.id">
+              <span class="node-flag small-flag">{{ (n.region && n.region.flag) || '🌐' }}</span>
+              <span class="name" :title="n.label">{{ n.label }}</span>
+              <span class="alt-meta">{{ n.latency != null ? Math.round(n.latency) + ' ms' : '—' }} ·
+                <span :class="['score-chip', gradeClass(n.score), 'mini']">{{ n.score == null ? '—' : n.score }}</span>
+              </span>
+              <el-button size="small" :disabled="!!switchBusyId || probeBusy" :loading="switchBusyId === n.id" @click="switchNode(n)">{{ switchBusyId === n.id ? '切换中' : '切换' }}</el-button>
+            </div>
+          </div>
+        </div>
+        </template>
+        <div class="loading-block" v-else>正在读取当前节点…</div>
+        </div>
+
+        <div class="card site-card">
+        <div class="card-head">
+            <div>
+              <h2>站点延迟</h2>
+              <p>经节点访问 4 个站点的端到端延迟（Clash API 实测）</p>
+            </div>
+        <span class="muted">{{ siteUpdatedText }}</span>
+        </div>
+        <div class="site-grid" v-if="siteCards.length">
+        <div class="site-item" v-for="s in siteCards" :key="s.id" :title="s.error || s.url">
+        <div class="site-top">
+        <span class="site-name">{{ s.name }}</span>
+        <span class="site-dot" :class="{ on: s.ok, off: !s.ok }"></span>
+        </div>
+        <div :class="['site-ms', latencyClass(s.ms)]">{{ s.ms == null ? '—' : Math.round(s.ms) }}<small>ms</small></div>
+        <div class="site-node" :title="s.node">{{ s.node || '' }}</div>
+        <svg class="spark" viewBox="0 0 120 34" preserveAspectRatio="none">
+        <path :d="s.sparkPath" fill="none" :stroke="s.sparkColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity=".85"></path>
+        <circle v-if="s.sparkLast" :cx="s.sparkLast.x" :cy="s.sparkLast.y" r="2.6" :fill="s.sparkColor"></circle>
+        </svg>
+        </div>
+        </div>
+        <div class="muted" v-else style="padding:14px">正在测试站点延迟…</div>
+        </div>
+
+        <div class="card network-card">
+        <div class="card-head">
+        <div>
+        <h2>网络与出口</h2>
+        <p>WAN / 代理出口 / 运行模式</p>
+        </div>
+        </div>
+        <div class="network-grid">
+          <div class="net-item" v-for="it in networkItems" :key="it[0]">
+            <span class="k">{{ it[0] }}</span>
+            <span class="v" v-if="!(isSensitiveNetItem(it[0]) && !showPublicIp)">{{ it[1] }}</span>
+            <el-tooltip v-else content="已隐藏，打开顶部“显示公网IP”查看" placement="top">
+              <span class="v ip-hidden" aria-label="IP 已隐藏">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.2A9.6 9.6 0 0 1 12 5c4.6 0 8.2 3.2 9.5 6-.5 1.1-1.4 2.3-2.6 3.3M6.3 6.4C4.7 7.4 3.5 8.9 2.5 11c1.4 2.8 5 6 9.5 6 1.1 0 2.1-.2 3.1-.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+            </el-tooltip>
+          </div>
+        </div>
+        </div>
+
+      </section>
+
+        <section class="grid traffic-grid">
+          <div class="card traffic-card">
+            <div class="card-head">
+              <div>
+                <h2>今日流量与小时趋势</h2>
+                <p>HomeProxy 代理流量（含探测下载）</p>
+              </div>
+              <div class="traffic-totals">
+                <div class="tt-item"><div class="k">今日下行</div><div class="v" style="color:#2563eb">{{ fmtBytes(traffic.today.down) }}</div></div>
+                <div class="tt-item"><div class="k">今日上行</div><div class="v" style="color:#0f9d68">{{ fmtBytes(traffic.today.up) }}</div></div>
+                <div class="tt-item"><div class="k">今日合计</div><div class="v">{{ fmtBytes((traffic.today.down || 0) + (traffic.today.up || 0)) }}</div></div>
+              </div>
+            </div>
+            <div class="chart-box">
+              <svg id="hourlyChart" class="chart-svg" viewBox="0 0 720 196" preserveAspectRatio="none">
+                <template v-if="hourlyBars.length">
+                  <template v-for="(g, gi) in [0,1,2,3,4]" :key="'grid' + gi">
+                    <line :x1="6" :y1="14 + 156 * gi / 4" :x2="714" :y2="14 + 156 * gi / 4" stroke="#e7eef8" :stroke-dasharray="gi === 4 ? '' : '3 4'" stroke-width="1"></line>
+                  </template>
+                  <g v-for="b in hourlyBars" :key="b.key">
+                    <title>{{ b.tip }}</title>
+                    <rect :x="b.x" :y="b.downY" :width="b.w" :height="b.downH" rx="2" :fill="b.downH > 0.5 ? '#5b9cf6' : '#e8eef7'" :opacity="b.downH > 0.5 ? 0.9 : 0.6"></rect>
+                    <rect :x="b.upX" :y="b.upY" :width="b.w" :height="b.upH" rx="2" fill="#2dd4bf" :opacity="b.upH > 0.5 ? 0.9 : 0.35"></rect>
+                  </g>
+                  <text v-for="b in hourlyBars" :key="'t' + b.key" :x="b.cx" y="191" text-anchor="middle" fill="#94a0b4" font-size="8">{{ b.label }}</text>
+                </template>
+                <text v-else x="360" y="94" text-anchor="middle" fill="#94a0b4" font-size="12">暂无流量数据</text>
+              </svg>
+            </div>
+            <div class="chart-legend">
+              <span><i class="dot down"></i>下行</span>
+              <span><i class="dot up"></i>上行</span>
+              <span class="muted">最近 24 小时</span>
+            </div>
+          </div>
+
+          <div class="card speed-card">
+            <div class="card-head">
+              <div>
+                <h2>实时速率</h2>
+                <p>HomeProxy 代理流量 · 最近 30 分钟采样</p>
+              </div>
+              <div class="speed-now">
+                <div class="sn down"><div class="k">下载</div><div class="v">{{ fmtRate(overview.proxyTraffic.down) }}</div></div>
+                <div class="sn up"><div class="k">上传</div><div class="v">{{ fmtRate(overview.proxyTraffic.up) }}</div></div>
+              </div>
+            </div>
+            <div class="chart-box">
+              <svg id="speedChart" class="chart-svg" viewBox="0 0 640 180" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="gDown" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#3b82f6" stop-opacity=".26"/><stop offset="1" stop-color="#3b82f6" stop-opacity="0"/></linearGradient>
+                  <linearGradient id="gUp" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#14b8a6" stop-opacity=".22"/><stop offset="1" stop-color="#14b8a6" stop-opacity="0"/></linearGradient>
+                </defs>
+                <template v-if="speedPaths">
+                  <template v-for="(g, gi) in [0,1,2,3]" :key="'sgrid' + gi">
+                    <line :x1="8" :y1="8 + 164 * gi / 3" :x2="632" :y2="8 + 164 * gi / 3" stroke="#e7eef8" stroke-dasharray="3 4" stroke-width="1"></line>
+                  </template>
+                  <path :d="speedPaths.downArea" fill="url(#gDown)"></path>
+                  <path :d="speedPaths.upArea" fill="url(#gUp)"></path>
+                  <path :d="speedPaths.downPath" fill="none" stroke="#3b82f6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"></path>
+                  <path :d="speedPaths.upPath" fill="none" stroke="#14b8a6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"></path>
+                  <circle :cx="632" :cy="speedPaths.lastDownY" r="3.2" fill="#3b82f6"></circle>
+                  <circle :cx="632" :cy="speedPaths.lastUpY" r="3.2" fill="#14b8a6"></circle>
+                </template>
+                <text v-else x="320" y="94" text-anchor="middle" fill="#94a0b4" font-size="12">正在采集速率…</text>
+              </svg>
+            </div>
+            <div class="chart-legend">
+              <span><i class="dot down"></i>下载</span>
+              <span><i class="dot up"></i>上传</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="grid connections-grid">
+          <div class="card conn-card">
+            <div class="card-head">
+              <div>
+                <h2>实时连接</h2>
+                <p>来自 HomeProxy Clash API，按实时速率排序</p>
+              </div>
+              <div class="conn-head-right">
+                <span class="pill subtle">{{ connsData ? connsData.count : 0 }} 条活跃连接</span>
+                <label class="switch-wrap" title="切换列表与飞线地球图">
+                  <span>飞线图</span>
+                  <el-switch v-model="flightMapOn" @change="onFlightMapToggle"></el-switch>
+                </label>
+              </div>
+            </div>
+            <el-table v-if="!flightMapOn" :data="connRows" height="620" class="hp-table conn-table" empty-text="当前没有活跃连接">
+              <el-table-column label="目标" min-width="190">
+                <template #default="scope">
+                  <div class="conn-host">
+                    <span class="h" :title="scope.row.host || scope.row.destinationIP">{{ scope.row.host || scope.row.destinationIP || '—' }}</span>
+                    <span class="ip">{{ scope.row.destinationIP ? scope.row.destinationIP + ':' + (scope.row.destinationPort || '') : '' }}<template v-if="scope.row.rule"> · {{ scope.row.rule }}</template></span>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="设备" width="140">
+                <template #default="scope">
+                  <span class="dev-name">{{ scope.row.device || scope.row.sourceIP || '—' }}</span>
+                  <span class="dev-ip">{{ scope.row.sourceIP || '' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column label="出站 / 链路" min-width="150">
+                <template #default="scope">
+                  <el-tooltip :content="chainText(scope.row)" placement="top">
+                    <span :class="['chain-tag', { direct: chainIsDirect(scope.row) }]">{{ chainText(scope.row) }}</span>
+                  </el-tooltip>
+                </template>
+              </el-table-column>
+              <el-table-column label="下行" width="104" align="right">
+                <template #default="scope">
+                  <span class="speed-val down">{{ fmtRate(scope.row.downSpeed) }}</span>
+                  <div class="num-sub">{{ fmtBytes(scope.row.download) }}</div>
+                </template>
+              </el-table-column>
+              <el-table-column label="上行" width="104" align="right">
+                <template #default="scope">
+                  <span class="speed-val up">{{ fmtRate(scope.row.upSpeed) }}</span>
+                  <div class="num-sub">{{ fmtBytes(scope.row.upload) }}</div>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div v-else class="flight-map-wrap">
+              <svg class="flight-map-svg" viewBox="0 0 1000 400" preserveAspectRatio="xMidYMid meet">
+                <defs>
+                  <filter id="flightGlow" x="-60%" y="-60%" width="220%" height="220%">
+                    <feGaussianBlur stdDeviation="2.6" result="blur"></feGaussianBlur>
+                    <feMerge><feMergeNode in="blur"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge>
+                  </filter>
+                </defs>
+                <image href="/vendor/world-map.svg" x="0" y="0" width="1000" height="400" preserveAspectRatio="none"></image>
+                <g class="flight-grid">
+                  <line v-for="n in 11" :key="'vl' + n" :x1="(n - 1) * 100" y1="0" :x2="(n - 1) * 100" y2="400" stroke="rgba(140,180,255,.08)" stroke-width="1"></line>
+                  <line v-for="n in 5" :key="'hl' + n" x1="0" :y1="(n - 1) * 100" x2="1000" :y2="(n - 1) * 100" stroke="rgba(140,180,255,.08)" stroke-width="1"></line>
+                </g>
+                <g v-for="arc in flightModel.arcs" :key="arc.id">
+                  <path :id="'flight-path-' + arc.id" :d="arc.d" fill="none" :stroke="arc.color" stroke-width="2" stroke-opacity=".5" stroke-linecap="round" filter="url(#flightGlow)"></path>
+                </g>
+                <g v-for="n in flightModel.nodes" :key="n.id">
+                  <circle :cx="n.x" :cy="n.y" :r="n.proxy ? 9 : 7" fill="none" :stroke="n.color" stroke-opacity=".35" stroke-width="1.5" class="flight-pulse"></circle>
+                  <circle :cx="n.x" :cy="n.y" :r="n.proxy ? 5 : 4" :fill="n.color" filter="url(#flightGlow)"></circle>
+                  <text :x="n.x + 8" :y="n.y - 7" class="flight-label">{{ n.label }}</text>
+                  <text :x="n.x + 8" :y="n.y + 7" class="flight-sublabel">{{ n.sub }}</text>
+                </g>
+                <circle v-for="m in flightModel.movers" :key="m.id" :id="'flight-dot-' + m.id" cx="0" cy="0" r="3.5" :fill="m.color" filter="url(#flightGlow)" opacity="0"></circle>
+              </svg>
+              <div class="flight-legend">
+                <span><i class="flight-dot-legend home"></i>我的位置</span>
+                <span><i class="flight-dot-legend proxy"></i>代理节点</span>
+                <span><i class="flight-dot-legend target"></i>访问目标</span>
+              </div>
+              <div class="flight-empty" v-if="!flightModel.hasDest">暂无活跃连接目标</div>
+            </div>
+          </div>
+
+          <div class="side-stack">
+            <div class="card mini-card">
+              <div class="card-head compact"><h2>活跃设备</h2><span class="muted">今日流量</span></div>
+              <div class="rank-list" v-if="topDevices.length">
+                <div class="rank-item" v-for="(it, i) in topDevices" :key="it.key">
+                  <span class="rank-index">{{ i + 1 }}</span>
+                  <div class="rank-body">
+            <div class="rank-name"><span class="n" :title="it.name + (it.ip ? ' · ' + it.ip : '')">{{ it.name }}</span><span class="b">{{ fmtBytes(it.total) }}</span></div>
+                    <div class="rank-bar"><i :style="{ width: it.pct + '%' }"></i></div>
+                  </div>
+                </div>
+              </div>
+              <div class="muted" v-else>暂无数据</div>
+            </div>
+            <div class="card mini-card">
+              <div class="card-head compact"><h2>热门目标</h2><span class="muted">今日流量</span></div>
+              <div class="rank-list" v-if="topHosts.length">
+                <div class="rank-item" v-for="(it, i) in topHosts" :key="it.key">
+                  <span class="rank-index">{{ i + 1 }}</span>
+                  <div class="rank-body">
+                    <div class="rank-name"><span class="n" :title="it.key">{{ it.key }}</span><span class="b">{{ fmtBytes(it.total) }}</span></div>
+                    <div class="rank-bar"><i :style="{ width: it.pct + '%' }"></i></div>
+                  </div>
+                </div>
+              </div>
+              <div class="muted" v-else>暂无数据</div>
+            </div>
+            <div class="card mini-card">
+              <div class="card-head compact"><h2>出站链路</h2><span class="muted">当前连接</span></div>
+              <div class="rank-list" v-if="topChains.length">
+                <div class="rank-item" v-for="(it, i) in topChains" :key="it.key">
+                  <span class="rank-index">{{ i + 1 }}</span>
+                  <div class="rank-body">
+                    <div class="rank-name"><span class="n" :title="it.key">{{ it.key }}</span><span class="b">{{ it.conns }} 条 · {{ fmtBytes(it.total) }}</span></div>
+                    <div class="rank-bar"><i :style="{ width: it.pct + '%' }"></i></div>
+                  </div>
+                </div>
+              </div>
+              <div class="muted" v-else>暂无数据</div>
+            </div>
+          </div>
+        </section>
+
+
+    </div>
+
+    <div class="tab-panel" v-show="activeTab === 'nodes'">
+      <section class="card nodes-card">
+        <div class="card-head nodes-head">
+          <div>
+            <div class="title-line">
+              <h2>节点质量评分</h2>
+              <span class="pill subtle">{{ summaryText }}</span>
+            </div>
+            <p>综合评分 = 延迟 40% + 抖动 20% + 下载带宽 20% + 握手延迟 20%，可用率低于 80% 平滑衰减</p>
+          </div>
+          <div class="node-tools">
+            <el-input v-model="nodeSearch" placeholder="搜索节点名称…" clearable class="node-search"></el-input>
+            <el-radio-group v-model="nodeFilter" size="small" class="node-filter">
+              <el-radio-button value="all">全部</el-radio-button>
+              <el-radio-button value="healthy">可用</el-radio-button>
+              <el-radio-button value="measured">已测带宽</el-radio-button>
+            </el-radio-group>
+            <el-select v-model="nodeSort" size="small" style="width: 132px">
+              <el-option label="按评分排序" value="score"></el-option>
+              <el-option label="按延迟排序" value="latency"></el-option>
+              <el-option label="按带宽排序" value="bandwidth"></el-option>
+              <el-option label="按名称排序" value="name"></el-option>
+            </el-select>
+            <el-button size="small" type="primary" :loading="probeBusy" @click="triggerProbe">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" v-if="!probeBusy"><path d="M13 2 4.5 13.2h6L9.8 22 20 10.4h-6.3L13 2Z" fill="currentColor"/></svg>
+              {{ probeBusy ? '探测中…' : '立即探测' }}
+            </el-button>
+          </div>
+        </div>
+
+        <div class="score-history-wrap">
+          <div class="score-history-head">
+            <span>综合评分走势</span>
+            <span class="muted">{{ scoreHistoryInfo }}</span>
+          </div>
+          <div class="score-bars" v-if="scoreBars.length">
+            <el-tooltip v-for="(b, i) in scoreBars" :key="i" :content="b.tip" placement="top" :show-after="120">
+              <div :class="['score-bar', b.cls, { empty: b.score == null }]" :style="{ height: b.height + '%' }"></div>
+            </el-tooltip>
+          </div>
+          <div class="muted" v-else style="padding:12px 2px">等待首次探测生成评分走势…</div>
+        </div>
+
+        <el-table :data="nodeList" height="560" class="hp-table node-table" :row-class-name="nodeRowClass" row-key="id">
+          <el-table-column label="节点" min-width="255">
+            <template #default="scope">
+              <div class="node-cell">
+                <span class="node-flag">{{ (scope.row.region && scope.row.region.flag) || '🌐' }}</span>
+                <div class="node-main">
+                  <div class="node-title">
+                    <span>{{ scope.row.label }}</span>
+                    <span class="cur-tag" v-if="scope.row.isCurrent">当前</span>
+                    <el-tooltip v-if="scope.row.provisional" content="尚未进行下载测速，带宽按估算分计算" placement="top">
+                      <span class="prov-tag">未测带宽</span>
+                    </el-tooltip>
+                  </div>
+                  <div class="node-sub" :title="(scope.row.type || '').toUpperCase() + ' · ' + (scope.row.server || '') + ':' + (scope.row.port || '')">
+                    {{ (scope.row.type || '').toUpperCase() }} · {{ scope.row.server }}:{{ scope.row.port }}
+                  </div>
+                </div>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="评分" width="78" align="right">
+            <template #default="scope">
+              <el-tooltip :disabled="!scope.row.components" :content="componentsTip(scope.row)" placement="top">
+                <span :class="['score-chip', gradeClass(scope.row.score)]">{{ scope.row.score == null ? '—' : scope.row.score }}</span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="可用率" width="86" align="right">
+            <template #default="scope">
+              <span class="num-main">{{ scope.row.availability == null ? '—' : fmtNum(scope.row.availability, 1) + '%' }}</span>
+              <div class="num-sub">{{ scope.row.checks || 0 }} 次</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="节点延迟" width="96" align="right">
+            <template #default="scope">
+              <el-tooltip content="我↔节点地址的TCP三次握手时间(不依赖ping)" placement="top">
+                <span :class="['num-main', latencyTextClass(scope.row.tcpLatency, 0.5)]">{{ scope.row.tcpLatency == null ? '—' : Math.round(scope.row.tcpLatency) + ' ms' }}</span>
+              </el-tooltip>
+              <div class="num-sub">我↔节点</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="经节点到目标 / 抖动" width="140" align="right">
+            <template #default="scope">
+              <el-tooltip content="4个站点延迟取中间2条做平均值" placement="top">
+                <span :class="['num-main', latencyTextClass(scope.row.latency, 1)]">{{ scope.row.latency == null ? '—' : fmtNum(scope.row.latency, 1) + ' ms' }}</span>
+              </el-tooltip>
+              <div class="num-sub">± {{ scope.row.jitter == null ? '—' : fmtNum(scope.row.jitter, 1) }} ms</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="站点延迟" width="196" align="right">
+            <template #default="scope">
+              <div class="node-site-lats">
+                <el-tooltip v-for="t in siteTargets" :key="t.key" :content="t.name" placement="top">
+                  <span :class="['site-lat-pill', siteLatClass(scope.row, t)]">
+                    <em>{{ siteTargetShort(t) }}</em>{{ siteLatText(scope.row, t) }}
+                  </span>
+                </el-tooltip>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="下载带宽" width="132" align="right">
+            <template #default="scope">
+              <span class="num-main" :class="{ 'bw-fail': bwInfo(scope.row).failed }">{{ bwInfo(scope.row).main }}</span>
+              <div class="num-sub">{{ bwInfo(scope.row).sub }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="112">
+            <template #default="scope">
+              <span :class="['state-badge', stateInfo(scope.row.state).cls]">{{ stateInfo(scope.row.state).label }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="最近探测" width="102" align="right">
+            <template #default="scope">
+              <el-tooltip :content="fmtDateTime(scope.row.lastAt)" placement="top">
+                <span class="muted">{{ fmtRelative(scope.row.lastAt) }}</span>
+              </el-tooltip>
+            </template>
+          </el-table-column>
+          <el-table-column label="" width="92" align="right" fixed="right">
+            <template #default="scope">
+              <span class="muted" v-if="scope.row.isCurrent">使用中</span>
+              <el-button v-else size="small" :disabled="!!switchBusyId || probeBusy" :loading="switchBusyId === scope.row.id" @click="switchNode(scope.row)">{{ switchBusyId === scope.row.id ? '切换中' : '切换' }}</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </section>
+    </div>
+
+    <div class="tab-panel logs-panel" v-show="activeTab === 'logs'">
+      <section class="card events-card">
+        <div class="card-head compact">
+          <h2>运行日志</h2>
+          <span class="muted">{{ lastProbeText }}</span>
+        </div>
+        <div class="event-list" v-if="eventsDesc.length">
+          <div class="event-item" v-for="(e, i) in eventsDesc" :key="i">
+            <span class="event-time">{{ fmtDateTime(e.at) }}</span>
+            <span :class="['event-kind', e.kind || 'probe']">{{ eventKindLabel(e.kind) }}</span>
+            <span class="event-msg">{{ e.msg }}</span>
+          </div>
+        </div>
+        <div class="muted" v-else>暂无日志</div>
+      </section>
+    </div>
+
+    <footer class="footer">
+      <span>HomeProxy Control · 数据每 2 秒刷新 · 节点探测每 {{ Math.round((overview.settings.probeIntervalSec || 0) / 60) }} 分钟</span>
+      <span>节点 {{ overview.summary.total }} · 可用 {{ overview.summary.usable }} · 探测{{ overview.service.probeRunning ? '进行中' : '空闲' }}</span>
+    </footer>
+  </main>
+
+  <main class="page" v-else>
+    <div class="card loading-block">正在连接 HomeProxy Control…</div>
+  </main>
+
+  <el-dialog v-model="settingsVisible" title="自动优选设置" width="760px" destroy-on-close>
+    <el-form :model="settingsForm" label-position="top" class="settings-form">
+      <div class="form-grid">
+        <el-form-item label="启用自动优选">
+          <el-switch v-model="settingsForm.autoSelect"></el-switch>
+        </el-form-item>
+        <el-form-item label="启用带宽测速">
+          <el-switch v-model="settingsForm.bandwidthEnabled"></el-switch>
+        </el-form-item>
+        <el-form-item label="探测间隔（分钟）">
+          <el-input-number v-model="probeIntervalMin" :min="1" :max="240" :step="1" controls-position="right"></el-input-number>
+          <div v-if="probeIntervalInvalid" style="font-size:11px;margin-top:4px;color:var(--red)">探测间隔超过评分窗口的 1/3，需要保证评分窗口时间 ≥ 探测时间的 3 倍</div>
+        </el-form-item>
+        <el-form-item label="评分窗口（分钟）">
+          <el-input-number v-model="settingsForm.scoreWindowMinutes" :min="5" :max="720" :step="5" controls-position="right"></el-input-number>
+        </el-form-item>
+        <el-form-item label="切换分差阈值">
+          <el-input-number v-model="settingsForm.margin" :min="0" :max="50" :step="1" controls-position="right"></el-input-number>
+        </el-form-item>
+        <el-form-item label="最短保持时间（秒）">
+          <el-input-number v-model="settingsForm.minDwellSec" :min="0" :max="86400" :step="60" controls-position="right"></el-input-number>
+        </el-form-item>
+        <el-form-item label="手动选择保持（秒）">
+          <el-input-number v-model="settingsForm.manualHoldSec" :min="0" :max="86400" :step="300" controls-position="right"></el-input-number>
+        </el-form-item>
+        <el-form-item label="带宽测速周期（小时）">
+          <el-input-number v-model="settingsForm.bandwidthIntervalHours" :min="1" :max="720" :step="1" controls-position="right"></el-input-number>
+        </el-form-item>
+        <el-form-item label="每轮测速节点数">
+          <el-input-number v-model="settingsForm.bandwidthCandidates" :min="0" :max="20" :step="1" controls-position="right"></el-input-number>
+        </el-form-item>
+        <el-form-item label="下载测速大小（MB）">
+          <el-input-number v-model="settingsForm.bandwidthSizeMB" :min="1" :max="10" :step="1" controls-position="right"></el-input-number>
+        </el-form-item>
+        <div class="form-span site-targets-editor">
+          <div class="form-span-title">站点探测目标（4 条）</div>
+          <div class="site-target-editor-row" v-for="(t, idx) in (settingsForm.siteTargets || [])" :key="t.key">
+            <span class="target-scope intl">{{ idx + 1 }}</span>
+            <el-input v-model="t.name" :placeholder="siteDefaultName(idx)" class="target-name"></el-input>
+            <el-input v-model="t.url" :placeholder="siteDefaultUrl(idx)"></el-input>
+          </div>
+          <div class="muted" style="font-size:11px;margin-top:6px">名称或地址留空时自动使用默认值：Google / GitHub / Facebook / YouTube。每条结果均为“路由器 → 代理节点 → 站点”的端到端延迟，经节点到目标取 4 条中去掉最快/最慢后的中间 2 条均值；另测“我↔节点”的 TCP 三次握手延迟（不依赖 ping）。</div>
+        </div>
+        <el-form-item label="站点探测超时（毫秒）">
+          <el-input-number v-model="settingsForm.siteProbeTimeoutMs" :min="1000" :max="20000" :step="500" controls-position="right"></el-input-number>
+        </el-form-item>
+      </div>
+    </el-form>
+    <template #footer>
+      <el-button @click="settingsVisible = false">取消</el-button>
+      <el-button type="primary" :loading="savingSettings" @click="saveSettings">保存设置</el-button>
+    </template>
+  </el-dialog>
+</div>
+
+<script src="/vendor/vue.global.prod.js"></script>
+<script src="/vendor/element-plus/index.full.min.js"></script>
+<script src="/vendor/element-plus/zh-cn.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
