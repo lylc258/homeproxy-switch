@@ -75,7 +75,7 @@
         </div>
         </div>
         </div>
-        <el-tooltip content="综合评分：延迟 40% · 抖动 20% · 下载带宽 20% · 握手延迟 20%，可用率低于 80% 平滑衰减" placement="left">
+        <el-tooltip :content="'综合评分：' + scoreFormulaText + '，可用率低于 80% 平滑衰减'" placement="left">
         <div :class="['score-ring', 'ring-' + gradeClass(current.score)]">
         <svg viewBox="0 0 96 96">
         <circle class="ring-bg" cx="48" cy="48" r="40"></circle>
@@ -92,14 +92,14 @@
         </div>
         <div class="current-metrics">
         <div class="metric-box">
-        <div class="k">延迟</div>
+        <div class="k">站点延迟</div>
         <div class="v">{{ current.latency != null ? fmtNum(current.latency, 1) : '—' }}<small>ms</small></div>
         <div class="s">{{ current.checks ? '基于 ' + current.checks + ' 次采样' : '尚无采样' }}</div>
         </div>
         <div class="metric-box">
-        <div class="k">抖动</div>
-        <div class="v">{{ current.jitter != null ? fmtNum(current.jitter, 1) : '—' }}<small>ms</small></div>
-        <div class="s">相邻延迟变化</div>
+        <div class="k">握手抖动</div>
+        <div class="v">{{ (current.tcpJitterSmooth != null ? current.tcpJitterSmooth : current.tcpJitter) != null ? fmtNum(current.tcpJitterSmooth != null ? current.tcpJitterSmooth : current.tcpJitter, 1) : '—' }}<small>ms</small></div>
+        <div class="s">近 {{ Math.min((overview.settings && overview.settings.scoreWindowMinutes) || 60, 60) }} 分钟平滑{{ current.tcpSmoothJitterCount ? '（' + current.tcpSmoothJitterCount + ' 次）' : '' }}</div>
         </div>
         <div class="metric-box">
         <div class="k">可用率</div>
@@ -391,7 +391,7 @@
               <h2>节点质量评分</h2>
               <span class="pill subtle">{{ summaryText }}</span>
             </div>
-            <p>综合评分 = 延迟 40% + 抖动 20% + 下载带宽 20% + 握手延迟 20%，可用率低于 80% 平滑衰减</p>
+            <p>综合评分 = {{ scoreFormulaText }}，仅使用最近 {{ (overview.settings && overview.settings.scoreWindowMinutes) || 60 }} 分钟样本，可用率低于 80% 平滑衰减</p>
           </div>
           <div class="node-tools">
             <el-input v-model="nodeSearch" placeholder="搜索节点名称…" clearable class="node-search"></el-input>
@@ -408,7 +408,7 @@
             </el-select>
             <el-button size="small" type="primary" :loading="probeBusy" @click="triggerProbe">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" v-if="!probeBusy"><path d="M13 2 4.5 13.2h6L9.8 22 20 10.4h-6.3L13 2Z" fill="currentColor"/></svg>
-              {{ probeBusy ? '探测中…' : '立即探测' }}
+              {{ probeBusy ? '探测中...' + probeProgress : '立即探测' }}
             </el-button>
           </div>
         </div>
@@ -459,20 +459,20 @@
               <div class="num-sub">{{ scope.row.checks || 0 }} 次</div>
             </template>
           </el-table-column>
-          <el-table-column label="节点延迟" width="96" align="right">
+          <el-table-column label="握手延迟 / 抖动" width="118" align="right">
             <template #default="scope">
-              <el-tooltip content="我↔节点地址的TCP三次握手时间(不依赖ping)" placement="top">
-                <span :class="['num-main', latencyTextClass(scope.row.tcpLatency, 0.5)]">{{ scope.row.tcpLatency == null ? '—' : Math.round(scope.row.tcpLatency) + ' ms' }}</span>
+              <el-tooltip :content="tcpHandshakeTip(scope.row)" placement="top">
+                <span :class="['num-main', latencyTextClass(scope.row.tcpLatencySmooth != null ? scope.row.tcpLatencySmooth : scope.row.tcpLatency, 0.5)]">{{ (scope.row.tcpLatencySmooth != null ? scope.row.tcpLatencySmooth : scope.row.tcpLatency) == null ? '—' : fmtNum(scope.row.tcpLatencySmooth != null ? scope.row.tcpLatencySmooth : scope.row.tcpLatency, 1) + ' ms' }}</span>
               </el-tooltip>
-              <div class="num-sub">我↔节点</div>
+              <div class="num-sub">± {{ (scope.row.tcpJitterSmooth != null ? scope.row.tcpJitterSmooth : scope.row.tcpJitter) == null ? '—' : fmtNum(scope.row.tcpJitterSmooth != null ? scope.row.tcpJitterSmooth : scope.row.tcpJitter, 1) }} ms</div>
             </template>
           </el-table-column>
-          <el-table-column label="经节点到目标 / 抖动" width="140" align="right">
+          <el-table-column label="站点延迟" width="130" align="right">
             <template #default="scope">
               <el-tooltip content="4个站点延迟取中间2条做平均值" placement="top">
                 <span :class="['num-main', latencyTextClass(scope.row.latency, 1)]">{{ scope.row.latency == null ? '—' : fmtNum(scope.row.latency, 1) + ' ms' }}</span>
               </el-tooltip>
-              <div class="num-sub">± {{ scope.row.jitter == null ? '—' : fmtNum(scope.row.jitter, 1) }} ms</div>
+              <div class="num-sub">4 站点截尾均值</div>
             </template>
           </el-table-column>
           <el-table-column label="站点延迟" width="196" align="right">
@@ -575,6 +575,18 @@
         <el-form-item label="下载测速大小（MB）">
           <el-input-number v-model="settingsForm.bandwidthSizeMB" :min="1" :max="10" :step="1" controls-position="right"></el-input-number>
         </el-form-item>
+        <div class="form-span score-weights-editor">
+          <div class="form-span-title">评分权重</div>
+          <div class="weight-bar-wrap">
+            <div class="weight-bar" id="scoreWeightBar">
+              <div class="weight-seg" v-for="w in weightSegments" :key="w.key" :style="{ width: w.value + '%', background: w.color }" :title="w.label + ' ' + w.value + '%'">
+                <span class="weight-name">{{ w.label }}</span><b>{{ w.value }}%</b>
+              </div>
+            </div>
+            <button v-for="h in weightHandles" :key="h.index" type="button" class="weight-handle" :style="{ left: h.left + '%' }" @pointerdown="startWeightDrag(h.index, $event)" :title="'拖动调整：' + h.leftLabel + ' / ' + h.rightLabel"></button>
+          </div>
+          <div class="muted" style="font-size:11px;margin-top:4px">总和固定 100%，每项可以为 0%；默认：握手延迟 30%、握手抖动 30%、站点延迟 20%、站点下载 20%；拖动倒三角只改变相邻两项的分配，其余项保持不变；</div>
+        </div>
         <div class="form-span site-targets-editor">
           <div class="form-span-title">站点探测目标（4 条）</div>
           <div class="site-target-editor-row" v-for="(t, idx) in (settingsForm.siteTargets || [])" :key="t.key">
@@ -582,7 +594,7 @@
             <el-input v-model="t.name" :placeholder="siteDefaultName(idx)" class="target-name"></el-input>
             <el-input v-model="t.url" :placeholder="siteDefaultUrl(idx)"></el-input>
           </div>
-          <div class="muted" style="font-size:11px;margin-top:6px">名称或地址留空时自动使用默认值：Google / GitHub / Facebook / YouTube。每条结果均为“路由器 → 代理节点 → 站点”的端到端延迟，经节点到目标取 4 条中去掉最快/最慢后的中间 2 条均值；另测“我↔节点”的 TCP 三次握手延迟（不依赖 ping）。</div>
+          <div class="muted" style="font-size:11px;margin-top:6px">名称或地址留空时自动使用默认值：Google / GitHub / Facebook / YouTube。每条结果均为“路由器 → 代理节点 → 站点”的端到端延迟，经节点到目标取 4 条中去掉最快/最慢后的中间 2 条均值；另串行测 3 次“路由器↔节点”TCP 握手（单次超时 3 秒，失败按 3 秒计入平均延迟；握手抖动取成功次数的最大值-最小值），握手延迟与抖动均取评分窗口内、且最多近 60 分钟的历史中位数参与评分。</div>
         </div>
         <el-form-item label="站点探测超时（毫秒）">
           <el-input-number v-model="settingsForm.siteProbeTimeoutMs" :min="1000" :max="20000" :step="500" controls-position="right"></el-input-number>

@@ -26,7 +26,7 @@
    uci get homeproxy.config.routing_mode
    ```
 
-4. **如安装过 Open-Box**，请先停用或彻底卸载，否则会与 HomeProxy 冲突（同时接管防火墙 / DNS）。
+4. **如安装过 Open-Box**，请先停用或彻底卸载，否则会与 HomeProxy 冲突（同时接管防火墙 / DNS / 路由）。
 
 5. 能够通过 SSH 以 `root` 登录路由器。
 
@@ -152,12 +152,12 @@ docker run -d --name homeproxy-switch --restart unless-stopped \
 
 | 参数 | 必须 | 说明 |
 | --- | --- | --- |
-| `--network host` | 是 | 访问宿主机 `127.0.0.1` 上的 Clash API / mixed 端口并采集 WAN 数据 |
+| `--network host` | 是 | 访问宿主机 `127.0.0.1` 上的 HomeProxy Clash API、临时探测 API 及宿主机网络接口 |
 | `--privileged` | 是 | 允许 `chroot /host` 执行宿主机命令、重启 HomeProxy |
 | `--pid host` | 是 | 识别宿主机上的 sing-box 进程 |
 | `-v /:/host` | 是 | 宿主机根文件系统只读挂载点（容器读取配置与系统信息） |
 | `-v /opt/homeproxy-switch:/app` | 是 | 源码与 `data/`、`var/` 持久化目录 |
-| `-e HP_HOST_APP_PATH=...` | 是 | 宿主机上项目目录路径，必须与 `-v ...:/app` 左侧一致 |
+| `-e HP_HOST_APP_PATH=...` | 否 | 宿主机上项目目录路径，必须与 `-v ...:/app` 左侧一致；未设置时自动探测 `/opt/homeproxy-switch` 或 `/opt/homeproxy-control` |
 | `-e HP_HTTP_PORT=8666` | 否 | 面板端口，默认 8666 |
 | `-e HP_HOST_ROOT=/host` | 否 | 宿主机根挂载点，默认 `/host` |
 
@@ -178,7 +178,9 @@ curl -s -X POST -H "Content-Type: application/json" -d '{}' \
   http://127.0.0.1:8666/api/action/probe
 ```
 
-打开面板后应能看到当前节点、节点评分排行、实时连接和流量数据。首次启动后节点评分需要经过数轮探测才会稳定。
+打开面板后应能看到当前节点、节点评分排行、站点延迟、实时连接和代理流量数据。
+
+节点探测为逐节点串行模式：每个节点依次执行 3 次 TCP 握手（单次超时 3 秒）和站点测试，完成后立即写回该节点结果并推进进度；70 个节点通常需要 2–3 分钟，存在失联节点时会更久。首次启动后节点评分需要经过数轮探测（尤其是握手延迟/抖动平滑和站点样本）才会稳定。
 
 ## 7. 更新与卸载
 
@@ -231,6 +233,13 @@ cp -p /etc/homeproxy/scripts/generate_client.uc.orig-homeproxy-switch \
 - 若缺失，重新执行 `sh deploy.sh`（会自动补丁并重启 HomeProxy），或按第 4 节手工配置
 - 同时确认 `uci get homeproxy.config.routing_mode` 为 `bypass_mainland_china` 或 `custom`
 
+**流量统计为什么与 WAN 口流量不一致**
+
+- 仪表盘的今日流量、小时趋势、实时速率统计的是 HomeProxy 代理流量（Clash API 的 `downloadTotal` / `uploadTotal` 增量），不是 WAN 网卡总流量
+- 每次节点探测使用的临时 sing-box 实例产生的流量（延迟/站点测试及带宽测速下载）也会并入统计
+- HomeProxy 重启后累计值会归零，程序会自动重建基线，不会出现负值或异常跳变
+- 历史数据中旧的 WAN 口径流量可以通过删除 `data/traffic.json` 重新开始累计（删除前请按需备份）
+
 **自动切换失败 / 提示 HomeProxy 重启失败**
 
 - 容器必须带 `--privileged --pid host -v /:/host`
@@ -247,10 +256,30 @@ cp -p /etc/homeproxy/scripts/generate_client.uc.orig-homeproxy-switch \
 
 **带宽测速消耗流量**
 
-- 默认关闭/启用可在面板设置中调整；每轮最多测 6 个节点、样本 2 MB，周期 6 小时
+- 默认开启；可在面板设置中调整测速周期、每轮节点数和样本大小（1–10 MB，默认 6 小时 / 6 个节点 / 2 MB）
 - 不需要时可关闭"启用带宽测速"，评分会自动按估算分计算
+- 测速流量会计入仪表盘的代理流量统计
+
+**LAN 内无法通过 DDNS 域名/公网 IP 访问端口映射（NAT 回流失败）**
+
+如果外网访问正常、局域网直接访问内网服务也正常，只有局域网通过公网域名/公网 IP 访问超时，通常是 Docker 启用的桥接防火墙导致。OpenWrt + Docker 的 `/etc/sysctl.d/12-br-netfilter-ip.conf` 会打开：
+
+```text
+net.bridge.bridge-nf-call-iptables=1
+net.bridge.bridge-nf-call-ip6tables=1
+```
+
+在 `/etc/sysctl.conf` 末尾加入以下内容并执行 `sysctl -p /etc/sysctl.conf`：
+
+```text
+net.bridge.bridge-nf-call-iptables=0
+net.bridge.bridge-nf-call-ip6tables=0
+```
+
+该配置重启后仍生效（`/etc/sysctl.conf` 在 `sysctl.d` 之后加载）。注意这会关闭桥接二层流量的 iptables 过滤；如依赖 Docker 多网桥二层隔离，需要评估该取舍。
 
 **数据会丢吗**
 
-- 评分、流量、设置都持久化在 `/opt/homeproxy-switch/data/`，重建容器不会丢失
+- 评分、握手历史、代理流量、设置都持久化在 `/opt/homeproxy-switch/data/`，重建容器不会丢失
+- 如需本地 GeoIP，可把 `IP2LOCATION-LITE-DB5.BIN` 与 `IP2LOCATION-LITE-DB5.IPV6.BIN` 放入 `data/`；不存在时自动回退到 ip-api
 - 只有删除该目录才会清空历史数据

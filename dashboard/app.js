@@ -19,6 +19,13 @@
     { key: 'facebook', name: 'Facebook', url: 'https://www.facebook.com/favicon.ico' },
     { key: 'youtube', name: 'YouTube', url: 'https://www.youtube.com/favicon.ico' }
   ];
+  const DEFAULT_SCORE_WEIGHTS = { handshake: 30, handshakeJitter: 30, siteLatency: 20, download: 20 };
+  const SCORE_WEIGHT_DEFS = [
+    { key: 'handshake', label: '握手延迟', color: '#3b82f6' },
+    { key: 'handshakeJitter', label: '握手抖动', color: '#8b5cf6' },
+    { key: 'siteLatency', label: '站点延迟', color: '#10b981' },
+    { key: 'download', label: '站点下载', color: '#f59e0b' }
+  ];
 
   const MAP_W = 1000;
   const MAP_H = 400;
@@ -188,6 +195,71 @@
       const probeIntervalMaxMin = computed(() => Math.max(1, Math.floor((Number(settingsForm.scoreWindowMinutes) || 60) / 3)));
       const probeIntervalInvalid = computed(() => Math.round((Number(settingsForm.probeIntervalSec) || 0) / 60) > probeIntervalMaxMin.value);
 
+      function weightValue(key) {
+        const w = settingsForm.scoreWeights;
+        const v = (w && typeof w === 'object') ? Number(w[key]) : NaN;
+        return Number.isFinite(v) ? Math.round(v) : DEFAULT_SCORE_WEIGHTS[key];
+      }
+      const weightSegments = computed(() => SCORE_WEIGHT_DEFS.map(d => Object.assign({}, d, { value: weightValue(d.key) })));
+      const weightHandles = computed(() => {
+        const vals = SCORE_WEIGHT_DEFS.map(d => weightValue(d.key));
+        let acc = 0;
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          acc += vals[i];
+          out.push({
+            index: i,
+            left: acc,
+            leftLabel: SCORE_WEIGHT_DEFS[i].label,
+            rightLabel: SCORE_WEIGHT_DEFS[i + 1].label
+          });
+        }
+        return out;
+      });
+      let weightDrag = null;
+
+      function startWeightDrag(index, ev) {
+        if (!settingsForm.scoreWeights || typeof settingsForm.scoreWeights !== 'object') {
+          settingsForm.scoreWeights = Object.assign({}, DEFAULT_SCORE_WEIGHTS);
+        }
+        const bar = document.getElementById('scoreWeightBar');
+        if (!bar) return;
+        ev.preventDefault();
+        weightDrag = { index, rect: bar.getBoundingClientRect() };
+        window.addEventListener('pointermove', onWeightDragMove);
+        window.addEventListener('pointerup', endWeightDrag, { once: true });
+      }
+      function onWeightDragMove(ev) {
+        if (!weightDrag || !settingsForm.scoreWeights) return;
+        const idx = weightDrag.index;
+        const leftKey = SCORE_WEIGHT_DEFS[idx].key;
+        const rightKey = SCORE_WEIGHT_DEFS[idx + 1].key;
+        const vals = SCORE_WEIGHT_DEFS.map(d => weightValue(d.key));
+        const beforeSum = vals.slice(0, idx).reduce((a, b) => a + b, 0);
+        const pairSum = vals[idx] + vals[idx + 1];
+        const minW = 0;
+        let pct = (ev.clientX - weightDrag.rect.left) / weightDrag.rect.width * 100;
+        pct = Math.max(beforeSum + minW, Math.min(beforeSum + pairSum - minW, pct));
+        let leftW = Math.round(pct - beforeSum);
+        leftW = Math.max(minW, Math.min(pairSum - minW, leftW));
+        settingsForm.scoreWeights[leftKey] = leftW;
+        settingsForm.scoreWeights[rightKey] = pairSum - leftW;
+      }
+      function endWeightDrag() {
+        weightDrag = null;
+        window.removeEventListener('pointermove', onWeightDragMove);
+      }
+      const scoreFormulaText = computed(() => {
+        const ov = overview.value;
+        const w = (ov && ov.settings && ov.settings.scoreWeights) || DEFAULT_SCORE_WEIGHTS;
+        const v = k => {
+          if (w && w[k] != null) return w[k];
+          if (k === 'handshakeJitter' && w && w.siteJitter != null) return w.siteJitter;
+          return DEFAULT_SCORE_WEIGHTS[k];
+        };
+        return `握手延迟 ${v('handshake')}% · 握手抖动 ${v('handshakeJitter')}% · 站点延迟 ${v('siteLatency')}% · 站点下载 ${v('download')}%`;
+      });
+
       const loading = { overview: false, nodes: false, site: false, conns: false };
       let prevProbeRunning = false;
       let intervals = [];
@@ -197,6 +269,14 @@
         const ov = overview.value;
         if (!ov) return false;
         return !!(ov.service.probeRunning || (nodesData.value && nodesData.value.probeRunning) || tick.value < probeLocalUntil.value);
+      });
+      const probeProgress = computed(() => {
+        if (!probeBusy.value) return '';
+        const lp = (overview.value && overview.value.lastProbe) || {};
+        const total = Number(lp.total) || 0;
+        if (total <= 0) return '';
+        const tested = Math.max(0, Math.min(total, Number(lp.tested) || 0));
+        return `(${tested}/${total})`;
       });
       const current = computed(() => (overview.value && overview.value.current) || {});
       const alternatives = computed(() => (overview.value && overview.value.alternatives) || []);
@@ -499,13 +579,24 @@
       const eventsDesc = computed(() => ((overview.value && overview.value.events) || []).slice().reverse());
       const lastProbeText = computed(() => {
         const lp = (overview.value && overview.value.lastProbe) || {};
+        if (lp.startedAt && !lp.finishedAt) {
+          const total = Number(lp.total) || 0;
+          const tested = Number(lp.tested) || 0;
+          return total > 0 ? `正在探测 ${tested}/${total}` : '正在探测';
+        }
         if (!lp.finishedAt) return '尚未探测';
         return `最近探测 ${fmtDateTime(lp.finishedAt)} · ${lp.ok ? '成功' : '失败'}${lp.ok ? ` · ${lp.succeeded || 0}/${lp.tested || 0}` : ''}`;
       });
 
       function componentsTip(row) {
         const c = row.components || {};
-        return `延迟 ${c.latency == null ? '—' : c.latency} · 抖动 ${c.jitter == null ? '—' : c.jitter} · 带宽 ${c.download == null ? '—' : c.download} · 握手 ${c.handshake == null ? '—' : c.handshake}`;
+        return `站点延迟 ${c.latency == null ? '—' : c.latency} · 握手抖动 ${c.jitter == null ? '—' : c.jitter} · 站点下载 ${c.download == null ? '—' : c.download} · 握手延迟 ${c.handshake == null ? '—' : c.handshake}`;
+      }
+      function tcpHandshakeTip(row) {
+        const raw = (row.tcpAttempts || []).map(x => x == null ? '失败' : (Math.round(Number(x)) + 'ms')).join(' / ') || '—';
+        const lat = row.tcpLatencySmooth != null ? row.tcpLatencySmooth : row.tcpLatency;
+        const jit = row.tcpJitterSmooth != null ? row.tcpJitterSmooth : row.tcpJitter;
+        return `本轮 3 次串行握手：${raw}；本轮平均 ${row.tcpLatency == null ? '—' : fmtNum(row.tcpLatency, 1) + 'ms'}，抖动 ${row.tcpJitter == null ? '—' : fmtNum(row.tcpJitter, 1) + 'ms'}；评分使用近 60 分钟内平滑中位数（延迟 ${row.tcpSmoothLatencyCount || 0} 次 / 抖动 ${row.tcpSmoothJitterCount || 0} 次）：${lat == null ? '—' : fmtNum(lat, 1) + 'ms'} / ±${jit == null ? '—' : fmtNum(jit, 1) + 'ms'}`;
       }
       function nodeRowClass({ row }) {
         return row.isCurrent ? 'current-row' : '';
@@ -632,9 +723,16 @@
         try {
           const r = await api('/api/action/probe', { method: 'POST', body: '{}' });
           if (r.ok) {
-            probeLocalUntil.value = Date.now() + 65000;
-            if (overview.value) overview.value.service.probeRunning = true;
-            ElMessage.success('已开始节点探测，大约需要 20–60 秒');
+            probeLocalUntil.value = Date.now() + 180000;
+            if (overview.value) {
+              overview.value.service.probeRunning = true;
+              if (overview.value.lastProbe) {
+                overview.value.lastProbe.finishedAt = null;
+                overview.value.lastProbe.startedAt = Date.now();
+                overview.value.lastProbe.tested = 0;
+              }
+            }
+            ElMessage.success('已开始节点探测，视节点数量和超时情况约需 2–3 分钟');
           } else {
             ElMessage.warning(r.error || '探测已在运行中');
           }
@@ -690,6 +788,13 @@
             url: d.url
           }));
         }
+        const sw = (settingsForm.scoreWeights && typeof settingsForm.scoreWeights === 'object') ? settingsForm.scoreWeights : {};
+        settingsForm.scoreWeights = {
+          handshake: Number.isFinite(Number(sw.handshake)) ? Math.round(Number(sw.handshake)) : DEFAULT_SCORE_WEIGHTS.handshake,
+          handshakeJitter: Number.isFinite(Number(sw.handshakeJitter != null ? sw.handshakeJitter : sw.siteJitter)) ? Math.round(Number(sw.handshakeJitter != null ? sw.handshakeJitter : sw.siteJitter)) : DEFAULT_SCORE_WEIGHTS.handshakeJitter,
+          siteLatency: Number.isFinite(Number(sw.siteLatency)) ? Math.round(Number(sw.siteLatency)) : DEFAULT_SCORE_WEIGHTS.siteLatency,
+          download: Number.isFinite(Number(sw.download)) ? Math.round(Number(sw.download)) : DEFAULT_SCORE_WEIGHTS.download
+        };
         settingsVisible.value = true;
       }
       async function saveSettings() {
@@ -741,7 +846,11 @@
         flightRaf = requestAnimationFrame(flightTick);
         intervals.push(setInterval(updateClock, 1000));
         await Promise.allSettled([loadOverview(), loadNodes(), loadSite(), loadConns()]);
-        intervals.push(setInterval(() => { if (!document.hidden) loadOverview(); }, 2000));
+        intervals.push(setInterval(() => {
+          if (document.hidden) return;
+          loadOverview();
+          if (probeBusy.value) loadNodes();
+        }, 2000));
         intervals.push(setInterval(() => { if (!document.hidden) loadConns(); }, 2000));
         intervals.push(setInterval(() => { if (!document.hidden) loadSite(); }, 10000));
         intervals.push(setInterval(() => { if (!document.hidden) loadNodes(); }, 15000));
@@ -750,16 +859,18 @@
         intervals.forEach(clearInterval);
         intervals = [];
         if (flightRaf) cancelAnimationFrame(flightRaf);
+        endWeightDrag();
       });
 
       return {
         overview, nodesData, siteData, connsData, clock, tick,
-        autoSelect, savingAuto, showPublicIp, onPublicIpToggle, isSensitiveNetItem, probeBusy, hpRunning,
+        autoSelect, savingAuto, showPublicIp, onPublicIpToggle, isSensitiveNetItem, probeBusy, probeProgress, hpRunning,
         flightMapOn, onFlightMapToggle, flightModel,
         current, alternatives, ringDash, summary, traffic,
         statCards, statIcons: STAT_ICONS,
         siteCards, siteUpdatedText, networkItems,
         siteTargets,
+        weightSegments, weightHandles, startWeightDrag, scoreFormulaText,
         summaryText, nodeSearch, nodeFilter, nodeSort, nodeList, scoreBars, scoreHistoryInfo,
         hourlyBars, speedPaths, connRows, topDevices, topHosts, topChains,
         eventsDesc, lastProbeText, switchBusyId,
@@ -768,7 +879,7 @@
         probeIntervalMin, probeIntervalMaxMin, probeIntervalInvalid,
         fmtNum, fmtBytes, fmtRate, fmtDateTime, fmtShortTime, fmtRelative, fmtDuration,
         gradeClass, gradeLabel, stateInfo, latencyClass, bwInfo, eventKindLabel,
-        componentsTip, nodeRowClass, chainText, chainIsDirect,
+        componentsTip, tcpHandshakeTip, nodeRowClass, chainText, chainIsDirect,
         siteTargetShort, siteLatText, siteLatClass, latencyTextClass,
         siteDefaultName, siteDefaultUrl,
         triggerProbe, switchNode, onAutoToggle, openSettings, saveSettings

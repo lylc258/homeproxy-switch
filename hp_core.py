@@ -26,7 +26,16 @@ import urllib.request
 
 HOST_ROOT = os.environ.get('HP_HOST_ROOT', '/host')
 APP_DIR = os.environ.get('HP_APP_DIR', '/app')
-HOST_APP_DIR = os.environ.get('HP_HOST_APP_PATH', '/opt/homeproxy-switch')
+def _detect_host_app_dir():
+    env_path = os.environ.get('HP_HOST_APP_PATH')
+    if env_path:
+        return env_path
+    for cand in ('/opt/homeproxy-switch', '/opt/homeproxy-control'):
+        if os.path.isdir(os.path.join(HOST_ROOT, cand.lstrip('/'))):
+            return cand
+    return '/opt/homeproxy-switch'
+
+HOST_APP_DIR = _detect_host_app_dir()
 DATA_DIR = os.path.join(APP_DIR, 'data')
 VAR_DIR = os.path.join(APP_DIR, 'var')
 STATE_PATH = os.path.join(DATA_DIR, 'state.json')
@@ -44,6 +53,10 @@ CLASH_API = 'http://127.0.0.1:9096'
 PROBE_API = 'http://127.0.0.1:19096'
 PROBE_SECRET = 'hp-probe'
 PROBE_PORT_BASE = 19300
+TCP_HANDSHAKE_TIMEOUT_MS = 3000
+TCP_HANDSHAKE_ATTEMPTS = 3
+TCP_HANDSHAKE_GAP_SEC = 0.1
+TCP_HANDSHAKE_HISTORY_MINUTES = 60
 
 CHROOT_BIN = shutil.which('chroot') or '/usr/sbin/chroot'
 STATE_LOCK = threading.RLock()
@@ -56,6 +69,14 @@ DEFAULT_SITE_TARGETS = [
     {'key': 'facebook', 'name': 'Facebook', 'url': 'https://www.facebook.com/favicon.ico'},
     {'key': 'youtube', 'name': 'YouTube', 'url': 'https://www.youtube.com/favicon.ico'},
 ]
+
+DEFAULT_SCORE_WEIGHTS = {
+    'handshake': 30,
+    'handshakeJitter': 30,
+    'siteLatency': 20,
+    'download': 20,
+}
+SCORE_WEIGHT_KEYS = ('handshake', 'handshakeJitter', 'siteLatency', 'download')
 
 LEGACY_SITE_KEYS = {'cn1', 'cn2', 'intl1', 'intl2'}
 STATE_SCHEMA_VERSION = 3
@@ -74,6 +95,7 @@ DEFAULT_CONFIG = {
     'bandwidthSizeMB': 2,
     'bandwidthRetrySec': 1800,
     'siteTargets': DEFAULT_SITE_TARGETS,
+    'scoreWeights': DEFAULT_SCORE_WEIGHTS,
     'siteProbeTimeoutMs': 5000,
     'siteTestIntervalSec': 60,
     'exitCheckIntervalSec': 600,
@@ -98,6 +120,44 @@ def bandwidth_size_bytes(settings):
     except Exception:
         mb = 2
     return mb * 1024 * 1024
+
+
+def normalize_score_weights(weights):
+    """Normalize the 4 scoring weights to integers summing to 100 (each 0..100)."""
+    base = DEFAULT_SCORE_WEIGHTS
+    src = weights if isinstance(weights, dict) else {}
+    vals = {}
+    for k in SCORE_WEIGHT_KEYS:
+        raw = src.get(k)
+        if raw is None and k == 'handshakeJitter':
+            # Migrate the old site-jitter weight key.
+            raw = src.get('siteJitter')
+        if raw is None:
+            raw = base[k]
+        try:
+            v = int(round(float(raw)))
+        except Exception:
+            v = base[k]
+        vals[k] = max(0, min(100, v))
+    if sum(vals.values()) <= 0:
+        return dict(base)
+    for _ in range(400):
+        total = sum(vals.values())
+        if total == 100:
+            break
+        if total < 100:
+            cands = [k for k in SCORE_WEIGHT_KEYS if vals[k] < 100]
+            if not cands:
+                break
+            k = max(cands, key=lambda kk: vals[kk])
+            vals[k] += 1
+        else:
+            cands = [k for k in SCORE_WEIGHT_KEYS if vals[k] > 0]
+            if not cands:
+                break
+            k = max(cands, key=lambda kk: vals[kk])
+            vals[k] -= 1
+    return vals
 
 
 def clamp(v, lo=0.0, hi=100.0):
@@ -188,6 +248,7 @@ def get_config():
     if _is_legacy_site_targets(raw_targets):
         raw_targets = None
     cfg['siteTargets'] = normalize_site_targets(raw_targets)
+    cfg['scoreWeights'] = normalize_score_weights(cfg.get('scoreWeights'))
     return cfg
 
 
@@ -198,6 +259,8 @@ def save_config(patch):
             continue
         if k == 'siteTargets':
             cfg[k] = normalize_site_targets(v)
+        elif k == 'scoreWeights':
+            cfg[k] = normalize_score_weights(v)
         elif isinstance(DEFAULT_CONFIG[k], bool):
             cfg[k] = bool(v)
         elif isinstance(DEFAULT_CONFIG[k], int):
@@ -223,6 +286,7 @@ def save_config(patch):
     cfg['bandwidthSizeMB'] = max(1, min(10, int(float(cfg.get('bandwidthSizeMB', 2)))))
     cfg['bandwidthRetrySec'] = max(60, min(86400, int(cfg['bandwidthRetrySec'])))
     cfg['siteProbeTimeoutMs'] = max(1000, min(20000, int(cfg.get('siteProbeTimeoutMs', 5000))))
+    cfg['scoreWeights'] = normalize_score_weights(cfg.get('scoreWeights'))
     cfg['siteTestIntervalSec'] = max(15, min(1800, int(cfg['siteTestIntervalSec'])))
     cfg['exitCheckIntervalSec'] = max(60, min(3600, int(cfg['exitCheckIntervalSec'])))
     save_json(CONFIG_PATH, cfg)
@@ -252,7 +316,11 @@ def load_state():
                         'latency', 'jitter', 'checks', 'success', 'failed',
                         'failStreak', 'lastOK', 'lastAt', 'lastFailAt',
                         'availability', 'state', 'score', 'grade', 'components',
-                        'provisional', 'scoreAt', 'tcpLatency', 'tcpLatencyOk', 'tcpLatencyAt'):
+                        'provisional', 'scoreAt', 'tcpLatency', 'tcpLatencyOk', 'tcpLatencyAt',
+                        'tcpJitter', 'tcpJitterOk', 'tcpAttempts', 'tcpSuccesses',
+                        'tcpAttemptCount', 'tcpTimeoutMs', 'tcpHistory',
+                        'tcpLatencySmooth', 'tcpJitterSmooth',
+                        'tcpSmoothLatencyCount', 'tcpSmoothJitterCount'):
                 ns.pop(key, None)
             ns['samples'] = []
         state['summary'] = None
@@ -733,6 +801,36 @@ def compute_node_score(ns, settings):
     else:
         jitter = None
 
+    # Handshake latency/jitter are smoothed over the score window to avoid a
+    # single probe round's transient TCP retransmission dominating the score.
+    tcp_hist = ns.get('tcpHistory')
+    if not isinstance(tcp_hist, list):
+        tcp_hist = []
+        if ns.get('tcpLatencyOk') and ns.get('tcpLatency') is not None:
+            tcp_hist.append({
+                'at': ns.get('tcpLatencyAt') or ns.get('lastAt') or now,
+                'latency': float(ns.get('tcpLatency')),
+                'jitter': float(ns.get('tcpJitter')) if ns.get('tcpJitterOk') and ns.get('tcpJitter') is not None else float(TCP_HANDSHAKE_TIMEOUT_MS),
+                'ok': True,
+            })
+        ns['tcpHistory'] = tcp_hist
+    hist_min_at = now - AVAIL_WINDOW_MINUTES * 60 * 1000
+    tcp_hist = [h for h in tcp_hist if isinstance(h, dict) and float(h.get('at') or 0) >= hist_min_at]
+    if len(tcp_hist) > 64:
+        tcp_hist = tcp_hist[-64:]
+    ns['tcpHistory'] = tcp_hist
+    # Handshake smoothing is capped at 1 hour even if the score window is larger.
+    tcp_hist_window_ms = min(window_ms, TCP_HANDSHAKE_HISTORY_MINUTES * 60 * 1000)
+    recent_hist = [h for h in tcp_hist if float(h.get('at') or 0) >= now - tcp_hist_window_ms]
+    lat_vals = [float(h['latency']) for h in recent_hist if h.get('latency') is not None]
+    jit_vals = [float(h['jitter']) for h in recent_hist if h.get('jitter') is not None]
+    if not lat_vals and ns.get('tcpLatencyOk') and ns.get('tcpLatency') is not None:
+        lat_vals = [float(ns['tcpLatency'])]
+    if not jit_vals and ns.get('tcpJitterOk') and ns.get('tcpJitter') is not None:
+        jit_vals = [float(ns['tcpJitter'])]
+    smooth_tcp_latency = round(float(statistics.median(lat_vals)), 1) if lat_vals else None
+    smooth_tcp_jitter = round(float(statistics.median(jit_vals)), 1) if jit_vals else None
+
     if checks == 0:
         state = 'untested'
     elif fail_streak >= 2 or success == 0:
@@ -753,16 +851,20 @@ def compute_node_score(ns, settings):
 
     if state not in ('untested', 'down') and latency is not None:
         l_score = clamp(100.0 - 0.12 * max(0.0, latency - 80.0))
-        if jitter is None:
-            # Fewer than 3 latency samples in the score window: neutral score.
-            j_score = 70.0
-        else:
-            j_score = clamp(100.0 - 0.35 * jitter - 0.008 * max(0.0, jitter - 20.0) ** 2)
-        tcp_latency = ns.get('tcpLatency')
+        tcp_latency = smooth_tcp_latency
         if ns.get('tcpLatencyOk') and tcp_latency is not None:
             t_score = clamp(100.0 - 0.24 * max(0.0, float(tcp_latency) - 40.0))
         else:
             t_score = 0.0
+        tcp_jitter = smooth_tcp_jitter
+        if tcp_jitter is not None:
+            j_score = clamp(100.0 - 0.35 * float(tcp_jitter) - 0.008 * max(0.0, float(tcp_jitter) - 20.0) ** 2)
+        elif ns.get('tcpAttempts'):
+            # Fewer than 2 successful handshakes: no stable jitter measurement.
+            j_score = 0.0
+        else:
+            # Legacy state before the first serial-handshake probe: neutral.
+            j_score = 70.0
         if bw is not None and not bw_failed:
             # 5 Mbps = 0, 20 Mbps ~ 60, 50 Mbps+ = 100 (thresholds match Open-Box defaults)
             if float(bw) <= 5.0:
@@ -779,7 +881,13 @@ def compute_node_score(ns, settings):
         else:
             d_score = 88.0  # provisional bandwidth estimate, mirrors Open-Box unmeasured state
             provisional = True
-        raw = 0.40 * l_score + 0.20 * j_score + 0.20 * d_score + 0.20 * t_score
+        w = normalize_score_weights(settings.get('scoreWeights'))
+        raw = (
+            w['handshake'] * t_score
+            + w['handshakeJitter'] * j_score
+            + w['siteLatency'] * l_score
+            + w['download'] * d_score
+        ) / 100.0
         av = availability or 0.0
         factor = 1.0 if av >= 80 else (max(0.0, av) / 80.0) ** 1.5
         score = int(round(clamp(raw * factor, 0.0, 100.0)))
@@ -798,6 +906,10 @@ def compute_node_score(ns, settings):
         'failStreak': fail_streak,
         'lastOK': last_ok,
         'availability': availability,
+        'tcpLatencySmooth': smooth_tcp_latency,
+        'tcpJitterSmooth': smooth_tcp_jitter,
+        'tcpSmoothLatencyCount': len(lat_vals),
+        'tcpSmoothJitterCount': len(jit_vals),
         # A down node (e.g. current handshake failed) must not show stale
         # window latency/jitter; keep the raw samples for recovery.
         'latency': latency if state != 'down' else None,
@@ -810,6 +922,14 @@ def compute_node_score(ns, settings):
         'scoreAt': ns.get('lastAt') if score is not None else None,
     })
     return ns
+
+
+def recompute_all_scores(state, settings=None):
+    settings = settings or get_config()
+    for ns in state.get('nodes', {}).values():
+        compute_node_score(ns, settings)
+    state['summary'] = compute_subscription_summary(state, settings)
+    return state
 
 
 def compute_subscription_summary(state, settings):
@@ -1085,50 +1205,99 @@ def site_trimmed_delay(values):
     return round(sum(vals) / len(vals), 1)
 
 
-def _tcp_handshake_ms(host, port, timeout_ms=5000, mark=None, attempts=3):
-    """Measure TCP 3-way handshake time to a node; retry up to `attempts` real connections."""
+def _tcp_handshake_once(host, port, timeout_ms=TCP_HANDSHAKE_TIMEOUT_MS, mark=None):
+    """Perform one real TCP 3-way handshake; return (ok, elapsed_ms)."""
     if not host or not port:
         return False, None
     timeout = max(0.2, float(timeout_ms) / 1000.0)
-    attempts = max(1, int(attempts or 1))
-    for attempt in range(attempts):
+    try:
+        infos = socket.getaddrinfo(str(host), int(port), type=socket.SOCK_STREAM)
+    except Exception:
+        infos = []
+    seen = set()
+    for family, socktype, proto, _canon, sockaddr in infos:
+        key = (family, sockaddr)
+        if key in seen:
+            continue
+        seen.add(key)
+        s = None
         try:
-            infos = socket.getaddrinfo(str(host), int(port), type=socket.SOCK_STREAM)
+            s = socket.socket(family, socktype, proto)
+            if mark:
+                # Bypass HomeProxy's own output redirect (it returns on self_mark),
+                # otherwise ports like 443/8443 would be intercepted locally and
+                # report a bogus ~0ms handshake time.
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_MARK', 36), int(mark))
+                except Exception:
+                    pass
+            s.settimeout(timeout)
+            t0 = time.perf_counter()
+            s.connect(sockaddr)
+            dt = time.perf_counter() - t0
+            return True, max(1, int(round(dt * 1000)))
         except Exception:
-            infos = []
-        seen = set()
-        for family, socktype, proto, _canon, sockaddr in infos:
-            key = (family, sockaddr)
-            if key in seen:
-                continue
-            seen.add(key)
-            s = None
-            try:
-                s = socket.socket(family, socktype, proto)
-                if mark:
-                    # Bypass HomeProxy's own output redirect (it returns on self_mark),
-                    # otherwise ports like 443/8443 would be intercepted locally and
-                    # report a bogus ~0ms handshake time.
-                    try:
-                        s.setsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_MARK', 36), int(mark))
-                    except Exception:
-                        pass
-                s.settimeout(timeout)
-                t0 = time.perf_counter()
-                s.connect(sockaddr)
-                dt = time.perf_counter() - t0
-                return True, max(1, int(round(dt * 1000)))
-            except Exception:
-                continue
-            finally:
-                if s is not None:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
-        if attempt + 1 < attempts:
-            time.sleep(0.2)
+            continue
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
     return False, None
+
+
+def _tcp_handshake_serial(host, port, timeout_ms=TCP_HANDSHAKE_TIMEOUT_MS, mark=None,
+                          attempts=TCP_HANDSHAKE_ATTEMPTS):
+    """Always run all attempts serially; keep every result (ms or None for failure)."""
+    vals = []
+    attempts = max(1, int(attempts))
+    for i in range(attempts):
+        ok, ms = _tcp_handshake_once(host, port, timeout_ms, mark)
+        vals.append(int(ms) if ok and ms is not None else None)
+        if i + 1 < attempts:
+            time.sleep(TCP_HANDSHAKE_GAP_SEC)
+    return vals
+
+
+def summarize_tcp_attempts(attempts, timeout_ms=TCP_HANDSHAKE_TIMEOUT_MS):
+    """Aggregate 3 serial handshake attempts.
+
+    - Latency: (sum of successful ms + timeout_ms for each failure) / total attempts
+      so a failure stretches the reported latency instead of being ignored.
+    - Jitter: max(successes) - min(successes) over successful attempts; requires >= 2.
+    """
+    vals = []
+    for v in (attempts or []):
+        if v is None:
+            vals.append(None)
+        else:
+            try:
+                vals.append(max(1, int(round(float(v)))))
+            except Exception:
+                vals.append(None)
+    succ = [v for v in vals if v is not None]
+    total_attempts = len(vals)
+    if not succ or not total_attempts:
+        return {
+            'latency': None,
+            'ok': False,
+            'jitter': None,
+            'jitterOk': False,
+            'successes': 0,
+            'attempts': total_attempts,
+        }
+    elapsed_sum = sum(succ) + (total_attempts - len(succ)) * int(timeout_ms)
+    latency = round(elapsed_sum / float(total_attempts), 1)
+    jitter = round(float(max(succ) - min(succ)), 1) if len(succ) >= 2 else None
+    return {
+        'latency': latency,
+        'ok': True,
+        'jitter': jitter,
+        'jitterOk': len(succ) >= 2,
+        'successes': len(succ),
+        'attempts': total_attempts,
+    }
 
 
 def _probe_http(node_id, settings, url, timeout_ms=None):
@@ -1281,9 +1450,11 @@ def run_probe(reason='scheduled'):
                 'finishedAt': None,
                 'ok': False,
                 'reason': reason,
+                'total': len(nodes),
                 'tested': 0,
                 'succeeded': 0,
                 'failed': 0,
+                'stage': 'starting',
                 'error': '',
             }
         mutate_state(init_state)
@@ -1309,10 +1480,10 @@ def run_probe(reason='scheduled'):
                 pass
             raise RuntimeError('probe sing-box 启动失败: %s' % tail)
 
-        # 1) Router <-> node handshake: TCP connect, up to 3 real attempts.
+        # Per-node serial probe: handshake (3 attempts, 3s timeout) then that
+        # node's site tests; persist each node's result and progress immediately
+        # before moving to the next node.
         site_timeout = int(settings.get('siteProbeTimeoutMs', 5000))
-        tcp_results = {}
-        tcp_at = now_ms()
         node_endpoints = {}
         self_mark = None
         infra_opts = sections.get('infra', {}).get('_options', {})
@@ -1324,130 +1495,156 @@ def run_probe(reason='scheduled'):
         for n in nodes:
             if n['id'] in ports:
                 node_endpoints[n['id']] = (opt_str(n['opts'], 'address'), opt_int(n['opts'], 'port'))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
-            futs = {}
-            for nid in ports.keys():
-                host, port = node_endpoints.get(nid, (None, None))
-                futs[ex.submit(_tcp_handshake_ms, host, port, site_timeout, self_mark, 3)] = nid
-            for fut in concurrent.futures.as_completed(futs):
-                nid = futs[fut]
-                try:
-                    tcp_results[nid] = fut.result()
-                except Exception:
-                    tcp_results[nid] = (False, None)
-        handshake_ok = {nid: bool(ok and ms is not None) for nid, (ok, ms) in tcp_results.items()}
 
-        # 2) Site latency tests through the temporary Clash API (19096), only for
-        #    nodes whose handshake succeeded. 1-3 site failures are tolerated;
-        #    all 4 sites failing counts as a failed sample.
         site_targets = settings.get('siteTargets') or []
-        site_results = {}
-        site_at = now_ms()
-        if site_targets:
-            tasks = []
-            for nid in ports.keys():
-                if not handshake_ok.get(nid, False):
-                    continue
-                for t in site_targets:
-                    if t.get('url'):
-                        tasks.append((nid, t['key'], t['url']))
-            if tasks:
-                def site_job(nid, key, url):
-                    ok, delay = _probe_http(nid, settings, url, site_timeout)
-                    return nid, key, ok, delay
-                with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
-                    futs = [ex.submit(site_job, nid, key, url) for nid, key, url in tasks]
-                    for fut in concurrent.futures.as_completed(futs):
-                        try:
-                            nid, key, ok, delay = fut.result()
-                        except Exception:
-                            continue
-                        site_results.setdefault(nid, {})[key] = (ok, delay)
+        target_keys = {t['key'] for t in site_targets}
+        nids = list(ports.keys())
 
-        # 3) Node latency = trimmed mean of successful sites; handshake failure or
-        #    all-4-sites failure counts as a failed sample.
+        def set_probe_total(state):
+            lp = state.setdefault('lastProbe', {})
+            lp['total'] = len(nids)
+            lp['tested'] = 0
+            lp['succeeded'] = 0
+            lp['failed'] = 0
+            lp['stage'] = 'handshake'
+        mutate_state(set_probe_total)
+
         node_latency_results = {}
-        for nid in ports.keys():
-            if not handshake_ok.get(nid, False):
-                node_latency_results[nid] = (False, None)
-                continue
-            res = site_results.get(nid) or {}
-            vals = []
-            for t in site_targets:
-                ok, delay = res.get(t['key'], (False, None))
-                if ok and delay:
-                    vals.append(delay)
-            delay = site_trimmed_delay(vals)
-            node_latency_results[nid] = (delay is not None, delay)
+        progress = {'done': 0, 'ok': 0}
+        site_tested_nodes = set()
 
-        def apply_probe_latency(state):
-            target_keys = {t['key'] for t in site_targets}
-            for nid, ns in state['nodes'].items():
-                sl = ns.get('siteLatency')
-                if isinstance(sl, dict):
-                    for k in list(sl.keys()):
-                        if k not in target_keys:
-                            sl.pop(k, None)
-                else:
-                    ns['siteLatency'] = {}
-                sh = ns.get('siteHistory')
-                if isinstance(sh, dict):
-                    for k in list(sh.keys()):
-                        if k not in target_keys:
-                            sh.pop(k, None)
-                else:
-                    ns['siteHistory'] = {}
-                res = site_results.get(nid)
+        def apply_node_result(state, nid, attempts, summary, node_site, node_at, tcp_at,
+                              delay, ok_sample, handshake_ok):
+            ns = state['nodes'].get(nid)
+            if not ns:
+                return
+            sl = ns.get('siteLatency')
+            if isinstance(sl, dict):
+                for k in list(sl.keys()):
+                    if k not in target_keys:
+                        sl.pop(k, None)
+            else:
+                ns['siteLatency'] = {}
+            sh = ns.get('siteHistory')
+            if isinstance(sh, dict):
+                for k in list(sh.keys()):
+                    if k not in target_keys:
+                        sh.pop(k, None)
+            else:
+                ns['siteHistory'] = {}
+            if handshake_ok:
                 for t in site_targets:
                     key = t['key']
                     prev = ns['siteLatency'].get(key) or {}
                     if prev and prev.get('url') != t.get('url'):
                         ns['siteHistory'][key] = []
-                    if res is not None:
-                        ok, delay = res.get(key, (False, None))
-                        ms = int(delay) if ok and delay else None
-                        ns['siteLatency'][key] = {
-                            'ms': ms,
-                            'ok': bool(ok and ms is not None),
-                            'at': site_at,
-                            'url': t.get('url'),
-                        }
-                        hist = ns['siteHistory'].setdefault(key, [])
-                        hist.append([site_at, ms])
-                        if len(hist) > 24:
-                            del hist[:-24]
-                    else:
-                        ns['siteLatency'][key] = {
-                            'ms': None,
-                            'ok': False,
-                            'at': site_at,
-                            'skipped': True,
-                            'url': t.get('url'),
-                        }
-                if nid in node_latency_results:
-                    _ok, delay = node_latency_results[nid]
-                    ns.setdefault('samples', []).append([site_at, delay])
-                    ns['lastAt'] = site_at
-                    ns['lastOK'] = delay is not None
-                    if delay is None:
-                        ns['lastFailAt'] = site_at
-            for nid, (ok, ms) in tcp_results.items():
-                ns = state['nodes'].get(nid)
-                if not ns:
-                    continue
-                if ok and ms is not None:
-                    ns['tcpLatency'] = int(ms)
-                    ns['tcpLatencyOk'] = True
-                    ns['tcpLatencyAt'] = tcp_at
+                    ok, res_delay = node_site.get(key, (False, None))
+                    ms = int(res_delay) if ok and res_delay else None
+                    ns['siteLatency'][key] = {
+                        'ms': ms,
+                        'ok': bool(ok and ms is not None),
+                        'at': node_at,
+                        'url': t.get('url'),
+                    }
+                    hist = ns['siteHistory'].setdefault(key, [])
+                    hist.append([node_at, ms])
+                    if len(hist) > 24:
+                        del hist[:-24]
+            else:
+                for t in site_targets:
+                    ns['siteLatency'][t['key']] = {
+                        'ms': None,
+                        'ok': False,
+                        'at': node_at,
+                        'skipped': True,
+                        'url': t.get('url'),
+                    }
+            ns.setdefault('samples', []).append([node_at, delay])
+            ns['lastAt'] = node_at
+            ns['lastOK'] = delay is not None
+            if delay is None:
+                ns['lastFailAt'] = node_at
+
+            ns['tcpLatency'] = summary['latency']
+            ns['tcpLatencyOk'] = bool(summary['ok'])
+            ns['tcpJitter'] = summary['jitter']
+            ns['tcpJitterOk'] = bool(summary['jitterOk'])
+            ns['tcpAttempts'] = list(attempts)
+            ns['tcpSuccesses'] = int(summary['successes'])
+            ns['tcpAttemptCount'] = int(summary['attempts'])
+            ns['tcpTimeoutMs'] = TCP_HANDSHAKE_TIMEOUT_MS
+            ns['tcpLatencyAt'] = tcp_at
+            hist = ns.get('tcpHistory')
+            if not isinstance(hist, list):
+                hist = []
+            hist.append({
+                'at': tcp_at,
+                'latency': float(summary['latency']) if summary['ok'] and summary['latency'] is not None else float(TCP_HANDSHAKE_TIMEOUT_MS),
+                'jitter': float(summary['jitter']) if summary['jitterOk'] and summary['jitter'] is not None else float(TCP_HANDSHAKE_TIMEOUT_MS),
+                'ok': bool(summary['ok']),
+                'jitterOk': bool(summary['jitterOk']),
+                'successes': int(summary['successes']),
+                'attempts': int(summary['attempts']),
+                'rawAttempts': list(attempts),
+            })
+            if len(hist) > 64:
+                del hist[:-64]
+            ns['tcpHistory'] = hist
+            compute_node_score(ns, settings)
+            state['summary'] = compute_subscription_summary(state, settings)
+            lp = state.setdefault('lastProbe', {})
+            lp['total'] = len(nids)
+            lp['tested'] = progress['done']
+            lp['succeeded'] = progress['ok']
+            lp['failed'] = max(0, progress['done'] - progress['ok'])
+            lp['stage'] = 'nodes'
+
+        site_ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        try:
+            for nid in nids:
+                host, ep_port = node_endpoints.get(nid, (None, None))
+                attempts = _tcp_handshake_serial(
+                    host, ep_port, TCP_HANDSHAKE_TIMEOUT_MS, self_mark, TCP_HANDSHAKE_ATTEMPTS)
+                summary = summarize_tcp_attempts(attempts, TCP_HANDSHAKE_TIMEOUT_MS)
+                tcp_at = now_ms()
+                handshake_ok = bool(summary.get('ok'))
+                node_site = {}
+                if handshake_ok and site_targets:
+                    futures = {}
+                    for t in site_targets:
+                        if t.get('url'):
+                            futures[site_ex.submit(_probe_http, nid, settings, t['url'], site_timeout)] = t['key']
+                    for fut, key in futures.items():
+                        try:
+                            ok, res_delay = fut.result()
+                        except Exception:
+                            ok, res_delay = False, None
+                        node_site[key] = (ok, res_delay)
+                    if futures:
+                        site_tested_nodes.add(nid)
+                if not handshake_ok:
+                    delay = None
+                    ok_sample = False
                 else:
-                    # Current handshake failed: node is considered offline and
-                    # must not use a stale handshake value for scoring.
-                    ns['tcpLatency'] = None
-                    ns['tcpLatencyOk'] = False
-                    ns['tcpLatencyAt'] = tcp_at
-            for ns in state['nodes'].values():
-                compute_node_score(ns, settings)
-        mutate_state(apply_probe_latency)
+                    vals = []
+                    for t in site_targets:
+                        ok, res_delay = node_site.get(t['key'], (False, None))
+                        if ok and res_delay:
+                            vals.append(res_delay)
+                    delay = site_trimmed_delay(vals)
+                    ok_sample = delay is not None
+                node_latency_results[nid] = (ok_sample, delay)
+                node_at = now_ms()
+                progress['done'] += 1
+                if ok_sample:
+                    progress['ok'] += 1
+                mutate_state(lambda state, nid=nid, attempts=attempts, summary=summary,
+                             node_site=node_site, node_at=node_at, tcp_at=tcp_at,
+                             delay=delay, ok_sample=ok_sample, handshake_ok=handshake_ok:
+                             apply_node_result(state, nid, attempts, summary, node_site, node_at,
+                                               tcp_at, delay, ok_sample, handshake_ok))
+        finally:
+            site_ex.shutdown(wait=True)
 
         # Bandwidth tests (serial, one node at a time)
         bw_results = {}
@@ -1557,11 +1754,13 @@ def run_probe(reason='scheduled'):
                 'finishedAt': now_ms(),
                 'ok': True,
                 'reason': reason,
+                'total': len(node_latency_results),
                 'tested': tested,
                 'succeeded': succeeded,
                 'failed': tested - succeeded,
                 'bandwidthTested': len(bw_results),
-                'siteTested': len(site_results),
+                'siteTested': len(site_tested_nodes),
+                'stage': 'done',
                 'error': '',
                 'switch': sel,
             }
@@ -1577,7 +1776,8 @@ def run_probe(reason='scheduled'):
         def mark_error(state):
             state['probeRunning'] = False
             lp = state.setdefault('lastProbe', {})
-            lp.update({'startedAt': started, 'finishedAt': now_ms(), 'ok': False, 'error': msg, 'reason': reason})
+            lp.update({'startedAt': started, 'finishedAt': now_ms(), 'ok': False, 'error': msg,
+                       'reason': reason, 'stage': 'error'})
             add_event(state, 'error', '节点探测失败: %s' % msg)
         mutate_state(mark_error)
         return {'ok': False, 'error': msg}

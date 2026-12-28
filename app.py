@@ -75,6 +75,16 @@ def node_card(ns, is_current=False, settings=None):
         'tcpLatency': ns.get('tcpLatency'),
         'tcpLatencyOk': bool(ns.get('tcpLatencyOk')),
         'tcpLatencyAt': ns.get('tcpLatencyAt'),
+        'tcpJitter': ns.get('tcpJitter'),
+        'tcpJitterOk': bool(ns.get('tcpJitterOk')),
+        'tcpLatencySmooth': ns.get('tcpLatencySmooth'),
+        'tcpJitterSmooth': ns.get('tcpJitterSmooth'),
+        'tcpSmoothLatencyCount': ns.get('tcpSmoothLatencyCount') or 0,
+        'tcpSmoothJitterCount': ns.get('tcpSmoothJitterCount') or 0,
+        'tcpAttempts': ns.get('tcpAttempts') or [],
+        'tcpSuccesses': ns.get('tcpSuccesses'),
+        'tcpAttemptCount': ns.get('tcpAttemptCount'),
+        'tcpTimeoutMs': ns.get('tcpTimeoutMs'),
         'availability': ns.get('availability'),
         'checks': ns.get('checks') or 0,
         'success': ns.get('success') or 0,
@@ -169,6 +179,13 @@ def build_overview():
             'tcpLatency': None,
             'tcpLatencyOk': False,
             'tcpLatencyAt': None,
+            'tcpJitter': None,
+            'tcpJitterOk': False,
+            'tcpLatencySmooth': None,
+            'tcpJitterSmooth': None,
+            'tcpSmoothLatencyCount': 0,
+            'tcpSmoothJitterCount': 0,
+            'tcpAttempts': [],
             'availability': None,
             'download': None,
             'provisional': False,
@@ -330,6 +347,8 @@ def current_site_payload():
         'tcpLatency': ns.get('tcpLatency'),
         'tcpLatencyOk': bool(ns.get('tcpLatencyOk')),
         'tcpLatencyAt': ns.get('tcpLatencyAt'),
+        'tcpJitter': ns.get('tcpJitter'),
+        'tcpJitterOk': bool(ns.get('tcpJitterOk')),
     }
 
 
@@ -456,6 +475,7 @@ class Handler(BaseHTTPRequestHandler):
                         'error': '探测间隔不能超过评分窗口的 1/3（评分窗口 %d 分钟，探测间隔最多 %d 分钟）' % (window_min, max_probe_min)
                     })
                 cfg = hc.save_config(body)
+                weights_changed = before.get('scoreWeights') != cfg.get('scoreWeights')
                 before_urls = {t.get('key'): t.get('url') for t in (before.get('siteTargets') or [])}
                 changed_keys = []
                 for t in (cfg.get('siteTargets') or []):
@@ -477,7 +497,12 @@ class Handler(BaseHTTPRequestHandler):
                     hc.mutate_state(clear_site)
                     if not hc.probe_is_running():
                         triggered = hc.trigger_probe_async('站点配置变更')
-                return self._send_json({'ok': True, 'settings': cfg, 'siteProbeTriggered': triggered})
+                if weights_changed or changed_keys:
+                    def recompute_scores(state):
+                        hc.recompute_all_scores(state, cfg)
+                    hc.mutate_state(recompute_scores)
+                return self._send_json({'ok': True, 'settings': cfg, 'siteProbeTriggered': triggered,
+                                        'weightsChanged': weights_changed})
             if path == '/api/action/probe-now-sync':
                 res = hc.run_probe('manual')
                 return self._send_json(res)
@@ -518,6 +543,8 @@ def main():
             lp['error'] = '服务重启导致探测中断'
             state['lastProbe'] = lp
     hc.mutate_state(_recover_probe)
+    # Re-apply the current score weights/formula to existing samples after start/upgrade.
+    hc.mutate_state(lambda state: hc.recompute_all_scores(state, hc.get_config()))
     collector.start()
     threading.Thread(target=probe_scheduler, name='hp-probe-scheduler', daemon=True).start()
     server = ThreadingHTTPServer(('0.0.0.0', HTTP_PORT), Handler)
